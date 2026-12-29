@@ -509,6 +509,26 @@ def parse_patches(diff: str) -> list[Patch]:
     """
     ...
 
+def parse_patches_strict(diff: str) -> list[Patch]:
+    """
+    Parses a string containing raw unified diff content using the strict parser.
+
+    The strict parser accepts only well-formed unified diffs: no markdown
+    fences, no lenient header repair, and no merging of duplicate file
+    sections. Pair it with apply_patch_to_content_strict or
+    apply_patches_to_dir_atomic_strict for literal, all-or-nothing application.
+
+    Args:
+        diff (str): The raw unified diff content.
+
+    Returns:
+        list[Patch]: A list of parsed patches.
+
+    Raises:
+        ParseError: If the content is not a well-formed strict unified diff.
+    """
+    ...
+
 def parse_conflict_markers(diff: str) -> list[Patch]:
     """
     Parses a string containing "Conflict Marker" style diffs (<<<<, ====, >>>>).
@@ -708,6 +728,29 @@ def apply_patch_to_content(
     """
     ...
 
+def apply_patch_to_content_strict(
+    patch: Patch,
+    original: str | None = None,
+) -> str:
+    """
+    Applies a Patch object to a string content in memory using strict literal matching.
+
+    Every context and removed line must match the original content exactly;
+    there is no fuzzing, whitespace normalization, or coordinate repair.
+    Untouched bytes, including line endings, are preserved verbatim.
+
+    Args:
+        patch (Patch): The patch to apply.
+        original (str | None, optional): The original content. None for file creation. Defaults to None.
+
+    Returns:
+        str: The new patched content.
+
+    Raises:
+        ApplyError: If any hunk fails to match the original content literally.
+    """
+    ...
+
 def apply_patch_to_file(
     patch: Patch,
     target_dir: str | os.PathLike[Any],
@@ -796,6 +839,29 @@ def apply_patches_to_dir_atomic(
         patches (list[Patch]): The patches to apply.
         target_dir (str | os.PathLike): The base directory to apply the patches.
         fuzz_factor (float, optional): Similarity threshold (0.0 to 1.0). Default is 0.7.
+        dry_run (bool, optional): If True, previews changes without writing to disk. Default is False.
+
+    Returns:
+        BatchResult: The aggregated results of the applications.
+    """
+    ...
+
+def apply_patches_to_dir_atomic_strict(
+    patches: list[Patch],
+    target_dir: str | os.PathLike[Any],
+    *,
+    dry_run: bool = False,
+) -> BatchResult:
+    """
+    Applies a list of patches to a directory on disk atomically, using strict literal matching.
+
+    Every hunk of every patch must match its target file exactly; there is no
+    fuzzing, whitespace normalization, or coordinate repair. Nothing is written
+    unless all patches apply cleanly.
+
+    Args:
+        patches (list[Patch]): The patches to apply.
+        target_dir (str | os.PathLike): The base directory to apply the patches.
         dry_run (bool, optional): If True, previews changes without writing to disk. Default is False.
 
     Returns:

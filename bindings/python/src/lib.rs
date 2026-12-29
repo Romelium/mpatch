@@ -14,6 +14,16 @@ fn map_parse_err(err: ::mpatch::ParseError) -> PyErr {
     ParseError::new_err(err.to_string())
 }
 
+/// Maps a core `mpatch::StrictParseError` into a Python `ParseError`.
+fn map_strict_parse_err(err: ::mpatch::StrictParseError) -> PyErr {
+    ParseError::new_err(err.to_string())
+}
+
+/// Maps a core `mpatch::StrictLiteralApplyError` into a Python `ApplyError`.
+fn map_strict_apply_err(err: ::mpatch::StrictLiteralApplyError) -> PyErr {
+    ApplyError::new_err(err.to_string())
+}
+
 /// Maps a core `mpatch::OneShotError` into the corresponding Python exception.
 fn map_oneshot_err(err: ::mpatch::OneShotError) -> PyErr {
     match err {
@@ -1094,6 +1104,32 @@ fn parse_patches(py: Python<'_>, diff: &str) -> PyResult<Vec<PyPatch>> {
 
 #[pyfunction]
 #[pyo3(signature = (diff))]
+/// Parses a string containing raw unified diff content using the strict parser.
+///
+/// The strict parser accepts only well-formed unified diffs: no markdown
+/// fences, no lenient header repair, and no merging of duplicate file
+/// sections. Pair it with `apply_patch_to_content_strict` or
+/// `apply_patches_to_dir_atomic_strict` for literal, all-or-nothing application.
+///
+/// Args:
+///     diff (str): The raw unified diff content.
+///
+/// Returns:
+///     list[Patch]: A list of parsed patches.
+///
+/// Raises:
+///     ParseError: If the content is not a well-formed strict unified diff.
+fn parse_patches_strict(py: Python<'_>, diff: &str) -> PyResult<Vec<PyPatch>> {
+    let diff_str = diff.to_string();
+    py.detach(move || {
+        ::mpatch::parse_patches_strict(&diff_str)
+            .map_err(map_strict_parse_err)
+            .map(|patches| patches.into_iter().map(|p| PyPatch { inner: p }).collect())
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (diff))]
 /// Parses a string containing "Conflict Marker" style diffs (<<<<, ====, >>>>).
 ///
 /// Args:
@@ -1318,6 +1354,37 @@ fn apply_patch_to_content(
 }
 
 #[pyfunction]
+#[pyo3(signature = (patch, original=None))]
+/// Applies a Patch object to a string content in memory using strict literal matching.
+///
+/// Every context and removed line must match the original content exactly;
+/// there is no fuzzing, whitespace normalization, or coordinate repair.
+/// Untouched bytes, including line endings, are preserved verbatim.
+///
+/// Args:
+///     patch (Patch): The patch to apply.
+///     original (str | None, optional): The original content. None for file creation. Defaults to None.
+///
+/// Returns:
+///     str: The new patched content.
+///
+/// Raises:
+///     ApplyError: If any hunk fails to match the original content literally.
+fn apply_patch_to_content_strict(
+    py: Python<'_>,
+    patch: &PyPatch,
+    original: Option<&str>,
+) -> PyResult<String> {
+    let patch_inner = patch.inner.clone();
+    let orig_str = original.map(String::from);
+
+    py.detach(move || {
+        ::mpatch::apply_patch_to_content_strict(&patch_inner, orig_str.as_deref())
+            .map_err(map_strict_apply_err)
+    })
+}
+
+#[pyfunction]
 #[pyo3(signature = (patch, target_dir, *, fuzz_factor=0.7, dry_run=false, atomic=false))]
 /// Applies a Patch object to a file on disk.
 ///
@@ -1448,6 +1515,38 @@ fn apply_patches_to_dir_atomic(
     dry_run: bool,
 ) -> PyBatchResult {
     apply_patches_to_dir(py, patches, target_dir, fuzz_factor, dry_run, true)
+}
+
+#[pyfunction]
+#[pyo3(signature = (patches, target_dir, *, dry_run=false))]
+/// Applies a list of patches to a directory on disk atomically, using strict literal matching.
+///
+/// Every hunk of every patch must match its target file exactly; there is no
+/// fuzzing, whitespace normalization, or coordinate repair. Nothing is written
+/// unless all patches apply cleanly.
+///
+/// Args:
+///     patches (list[Patch]): The patches to apply.
+///     target_dir (str | os.PathLike): The base directory to apply the patches.
+///     dry_run (bool, optional): If True, previews changes without writing to disk. Default is False.
+///
+/// Returns:
+///     BatchResult: The aggregated results of the applications.
+fn apply_patches_to_dir_atomic_strict(
+    py: Python<'_>,
+    patches: Vec<PyPatch>,
+    target_dir: PathBuf,
+    dry_run: bool,
+) -> PyBatchResult {
+    let options = build_apply_options(0.0, dry_run);
+
+    let patches_inner: Vec<::mpatch::Patch> = patches.into_iter().map(|p| p.inner).collect();
+
+    let result = py.detach(move || {
+        ::mpatch::apply_patches_to_dir_atomic_strict(&patches_inner, &target_dir, options)
+    });
+
+    PyBatchResult { inner: result }
 }
 
 #[pyfunction]
@@ -1626,16 +1725,19 @@ fn mpatch(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_auto, m)?)?;
     m.add_function(wrap_pyfunction!(parse_diffs, m)?)?;
     m.add_function(wrap_pyfunction!(parse_patches, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_patches_strict, m)?)?;
     m.add_function(wrap_pyfunction!(parse_conflict_markers, m)?)?;
     m.add_function(wrap_pyfunction!(parse_aider, m)?)?;
     m.add_function(wrap_pyfunction!(invert_patches, m)?)?;
     m.add_function(wrap_pyfunction!(merge_patches, m)?)?;
     m.add_function(wrap_pyfunction!(create_unified_diff, m)?)?;
     m.add_function(wrap_pyfunction!(apply_patch_to_content, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_patch_to_content_strict, m)?)?;
     m.add_function(wrap_pyfunction!(apply_patch_to_file, m)?)?;
     m.add_function(wrap_pyfunction!(apply_patch_to_file_atomic, m)?)?;
     m.add_function(wrap_pyfunction!(apply_patches_to_dir, m)?)?;
     m.add_function(wrap_pyfunction!(apply_patches_to_dir_atomic, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_patches_to_dir_atomic_strict, m)?)?;
     m.add_function(wrap_pyfunction!(suggest_close_file_paths, m)?)?;
     m.add_function(wrap_pyfunction!(is_ellipsis_line, m)?)?;
     m.add_function(wrap_pyfunction!(is_plausible_file_path, m)?)?;

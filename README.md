@@ -166,6 +166,27 @@ The debug report contains the file states, logs, and diffs. Paths such as your h
 
 Executable-bit changes are applied only on Unix. On Windows, `mpatch` applies the content and prints a warning.
 
+## Strict mode
+
+When the diff is machine-generated rather than an AI reply, the strict library functions (Rust and Python) give the opposite guarantee: apply only if every line matches exactly where the `@@` header says. Pass a raw unified diff that starts with the `---` and `+++` file headers, as `diff -u` writes it, and leave out Git metadata such as `diff --git`, `index`, and mode lines. The lenient behavior above remains the default.
+
+```rust,no_run
+use mpatch::{apply_patches_to_dir_atomic_strict, parse_patches_strict, ApplyOptions};
+use std::path::Path;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let diff = "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n x = 1\n-y = 2\n+y = 3\n";
+    let patches = parse_patches_strict(diff)?;
+    let batch = apply_patches_to_dir_atomic_strict(&patches, Path::new("./my_project"), ApplyOptions::exact());
+    assert!(batch.all_applied_cleanly());
+    Ok(())
+}
+```
+
+- **Literal, not fuzzy:** `apply_patch_to_content_strict()` and the directory form require every context and removed line to match the file's line contents exactly at the old-file coordinates declared in the `@@` header; the LF or CRLF terminator is not part of the comparison. No relocation, fuzz, or whitespace and indentation repair. Lines the patch does not touch keep their original bytes, endings included.
+- **All or nothing:** any mismatch rejects the whole patch, and the directory form writes nothing unless every hunk of every patch applies. Preview without writing using `ApplyOptions::builder().dry_run(true).build()`, or `dry_run=True` in Python.
+- **Accepted subset:** raw unified diffs only, as `diff -u` produces them. Markdown fences, `diff --git` extended headers, `index` and mode lines, renames, and binary patches are rejected, as are truncated hunks and two sections for the same file.
+
 ## Library Usage
 
 Use the library to build `mpatch` into an editor, a coding agent, or another tool.
