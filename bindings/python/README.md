@@ -146,6 +146,44 @@ app.py, hunk 1: Best fuzzy match at line 1 (score: 0.495) was below threshold (0
 
 `failure.error_type` names the reason, such as `"ContextNotFound"`, `"FuzzyMatchBelowThreshold"`, or `"AmbiguousExactMatch"`. Fuzzy failures also carry `best_score`, `threshold`, and the near-miss location in `location_start` and `location_length`.
 
+## Strict mode
+
+Use strict mode when a mismatch must stop the edit. Pass a raw unified diff starting with `---` and `+++` headers, without Git metadata. The strict parser retains the file operation: `--- /dev/null` requires a new path, `+++ /dev/null` removes a file, and removing the last line in an ordinary edit leaves an empty file. Existing functions keep their permissive behavior.
+
+```python
+import mpatch
+import tempfile
+from pathlib import Path
+
+diff = """\
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,2 @@
+ x = 1
+-y = 2
++y = 3
+"""
+
+patches = mpatch.parse_patches_strict(diff)
+print(mpatch.apply_patch_to_content_strict(patches[0], "x = 1\ny = 2\n"))
+
+with tempfile.TemporaryDirectory() as tmp:
+    target = Path(tmp) / "app.py"
+    target.write_text("x = 1\ny = 2\n")
+    batch = mpatch.apply_patches_to_dir_atomic_strict(patches, tmp, dry_run=True)
+    assert batch.all_applied_cleanly
+    assert target.read_text() == "x = 1\ny = 2\n"
+```
+
+```text
+x = 1
+y = 3
+```
+
+- `parse_patches_strict` accepts only raw unified diffs, as `diff -u` produces them. Markdown fences, `diff --git` extended headers, `index` and mode lines, truncated hunks, and two sections for the same file all raise `mpatch.ParseError`.
+- `apply_patch_to_content_strict` compares context and removed lines with the file's line contents at the old-file coordinates declared in the `@@` header, ignoring only the LF or CRLF terminator: no fuzz, no relocation, no whitespace repair. Any mismatch raises `mpatch.ApplyError` and produces no output. Lines the patch does not touch keep their original bytes, endings included.
+- `apply_patches_to_dir_atomic_strict(patches, directory)` writes nothing unless every hunk of every patch matches; the `dry_run=True` call above previews a patch against a temporary tree and leaves the file on disk untouched.
+
 ## More
 
 - `parse_auto` and `parse_single_patch` return `Patch` objects, which you can index and slice by hunk and reverse with `~patch`.

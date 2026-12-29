@@ -6306,6 +6306,392 @@ pub fn parse_patches(content: &str) -> Result<Vec<Patch>, ParseError> {
     parse_patches_from_lines(content.lines())
 }
 
+/// The exact `\ No newline at end of file` marker recognized in strict parsing.
+const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
+
+/// Errors produced by [`parse_patches_strict()`].
+///
+/// This enum is deliberately separate from [`ParseError`] so that strict-mode
+/// variants never break exhaustive matches downstream code writes against the
+/// permissive parser's error type.
+#[derive(Error, Debug, PartialEq)]
+pub enum StrictParseError {
+    /// The input was empty; a strict parse requires at least one file section.
+    #[error("Empty input is not a valid unified diff")]
+    EmptyInput,
+    /// A hunk header was found where a `--- ` file header was required.
+    #[error("Hunk found on line {line} without a file path header (e.g., '--- a/path/to/file')")]
+    MissingFileHeader {
+        /// The line number where the hunk started.
+        line: usize,
+    },
+    /// A `--- ` file header in a strict parse was not immediately followed by a
+    /// matching `+++ ` header.
+    #[error("File header on line {line} is not followed by a '+++ ' new-file header")]
+    MissingNewFileHeader {
+        /// The line number of the `--- ` header whose `+++ ` partner is missing.
+        line: usize,
+    },
+    /// A `--- ` or `+++ ` file header in a strict parse was malformed: its path was
+    /// empty or unparseable.
+    #[error("Malformed file header on line {line}")]
+    MalformedFileHeader {
+        /// The line number of the offending `--- ` or `+++ ` header.
+        line: usize,
+    },
+    /// The `--- ` and `+++ ` headers of a strict parse named different files. Apart
+    /// from a single `a/` or `b/` prefix the paths must be equal, or exactly one
+    /// side must be the literal `/dev/null`.
+    #[error("File headers around line {line} name different files")]
+    MismatchedFileHeaders {
+        /// The line number of the `+++ ` header that failed to match the `--- ` header.
+        line: usize,
+    },
+    /// A line where a hunk header was expected did not match the strict unified
+    /// diff form `@@ -start[,count] +start[,count] @@`. Signed ranges, a zero
+    /// start with a nonzero count, and both counts zero are rejected here.
+    #[error("Malformed hunk header on line {line}")]
+    MalformedHunkHeader {
+        /// The line number of the malformed hunk header.
+        line: usize,
+    },
+    /// A `--- ` / `+++ ` file section in a strict parse contained no hunks.
+    #[error("File section starting at line {line} contains no hunks")]
+    NoHunks {
+        /// The line after the file headers, where a hunk header was expected.
+        line: usize,
+    },
+    /// A hunk body ended (at end of input, or at a line that is not a valid body
+    /// line) before its declared old and new line counts were satisfied.
+    #[error("Hunk body ended at line {line} with {expected} declared line(s) missing")]
+    TruncatedHunk {
+        /// The line where a hunk body line was expected but not found. At end of
+        /// input this is one past the last line.
+        line: usize,
+        /// The number of old and new body lines still missing when parsing
+        /// stopped, saturated to avoid overflow on huge declared counts.
+        expected: usize,
+    },
+    /// A line appeared where the strict unified diff grammar allows none: trailing
+    /// junk after a valid patch, an orphan `+++ ` line, a misplaced
+    /// `\ No newline at end of file` marker, or body lines beyond the hunk's
+    /// declared counts.
+    #[error("Unexpected line at line {line} in strict unified diff")]
+    UnexpectedLine {
+        /// The line number of the offending line.
+        line: usize,
+    },
+    /// Two file sections in a single strict parse targeted the same path. In
+    /// atomic strict application every hunk's coordinates refer to the
+    /// original file, so staging a second section for the same path on top of
+    /// the first would silently reinterpret those coordinates; duplicates are
+    /// rejected instead.
+    #[error("Duplicate file section for {path} starting at line {line}")]
+    DuplicateFileSection {
+        /// The 1-based line of the repeated section's `--- ` header.
+        line: usize,
+        /// The target path that appears in more than one file section.
+        path: String,
+    },
+}
+
+/// Parses a hunk header in strict unified diff form:
+/// `@@ -start[,count] +start[,count] @@[ section heading]`.
+///
+/// Returns `(old_start, old_count, new_start, new_count)`, or `None` if the line
+/// deviates from the form. A missing count means 1, as `diff` omits it for single
+/// lines. A start of 0 is only valid with a count of 0 (the empty side of a
+/// creation or deletion), and both counts may not be 0.
+fn parse_strict_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
+    let after_first = line.strip_prefix("@@ ")?;
+    let (ranges, section) = after_first.split_once(" @@")?;
+    if !section.is_empty() && !section.starts_with(' ') {
+        return None;
+    }
+    let (old_part, new_part) = ranges.split_once(" +")?;
+    let (old_start, old_count) = parse_strict_hunk_range(old_part.strip_prefix('-')?)?;
+    let (new_start, new_count) = parse_strict_hunk_range(new_part)?;
+    if old_count == 0 && new_count == 0 {
+        return None;
+    }
+    Some((old_start, old_count, new_start, new_count))
+}
+
+/// Parses one `start[,count]` side of a strict hunk header.
+///
+/// Rejects signed or non-decimal numbers, and a start of 0 combined with a
+/// nonzero count.
+fn parse_strict_hunk_range(range: &str) -> Option<(usize, usize)> {
+    let (start, count) = match range.split_once(',') {
+        Some((start, count)) => (parse_strict_number(start)?, parse_strict_number(count)?),
+        None => (parse_strict_number(range)?, 1),
+    };
+    if start == 0 && count != 0 {
+        return None;
+    }
+    Some((start, count))
+}
+
+/// Parses an unsigned decimal number, rejecting signs, empties, and non-digits.
+fn parse_strict_number(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Pairs a `---`/`+++` header path pair in strict form, returning the target path.
+///
+/// Accepts identical paths (modulo a single `a/` / `b/` prefix) or exactly one
+/// side being the literal `/dev/null` (a creation or deletion). `a/dev/null` and
+/// `b/dev/null` are ordinary paths. Returns `None` for any other combination,
+/// including both sides being `/dev/null`, or a path that becomes empty after
+/// prefix stripping (for example `--- a/` or `+++ b/`).
+fn strict_pair_header_paths(old: &str, new: &str) -> Option<String> {
+    let old_null = old == "/dev/null";
+    let new_null = new == "/dev/null";
+    if old_null && new_null {
+        return None;
+    }
+    let old = old.strip_prefix("a/").unwrap_or(old);
+    let new = new.strip_prefix("b/").unwrap_or(new);
+    if old.is_empty() || new.is_empty() {
+        return None;
+    }
+    if old_null {
+        Some(new.to_owned())
+    } else if new_null || old == new {
+        Some(old.to_owned())
+    } else {
+        None
+    }
+}
+
+/// File operation declared by a unified diff's two file headers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Operation {
+    Create,
+    Modify,
+    Delete,
+}
+
+/// A parsed diff retaining file intent even for edits with empty results.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrictPatch {
+    patch: Patch,
+    operation: Operation,
+}
+
+impl std::ops::Deref for StrictPatch {
+    type Target = Patch;
+    fn deref(&self) -> &Patch {
+        &self.patch
+    }
+}
+
+/// Parses a string containing one or more raw unified diff patches, strictly.
+///
+/// Unlike [`parse_patches()`], which tolerates and repairs many malformed or
+/// foreign inputs, this function accepts only well-formed unified diffs and
+/// reports an error instead of guessing. It is the right entry point when the
+/// input is expected to be a raw unified diff and silent
+/// repair (for example, treating a truncated hunk as a file deletion) would be
+/// dangerous.
+///
+/// # Accepted subset
+///
+/// * Non-empty input only; empty input is [`StrictParseError::EmptyInput`].
+/// * One or more file sections, each starting with a `--- <old>` line immediately
+///   followed by a `+++ <new>` line. The paths must be equal after stripping a
+///   single `a/` / `b/` prefix and non-empty after stripping, or exactly one
+///   side may be the literal `/dev/null` (a file creation or deletion). Git
+///   extended headers
+///   (`diff --git`, `index`, mode lines), markdown fences, and the `-- `
+///   signature are rejected.
+/// * Each section must contain at least one hunk whose header matches
+///   `@@ -start[,count] +start[,count] @@`, optionally followed by a space and
+///   section heading text. A missing count means 1. Ranges must be unsigned
+///   decimals; a start of 0 requires a count of 0, and both counts may not be 0.
+/// * Hunk bodies contain only ` ` (context), `-`, and `+` lines; an empty line
+///   inside a hunk is treated as blank context and stored as `" "`. The counts
+///   in the hunk header must match the body exactly; too few lines is
+///   [`StrictParseError::TruncatedHunk`] and too many is
+///   [`StrictParseError::UnexpectedLine`].
+/// * `\ No newline at end of file` markers are accepted only immediately after a
+///   body line whose side reaches its declared count at that point, and set
+///   `ends_with_newline` to `false` when attached to a `+` or ` ` line.
+/// * Nothing else may appear between or after hunks and sections: trailing junk,
+///   orphan `+++` lines, and prose after an otherwise valid prefix are errors.
+/// * Each file section produces its own `StrictPatch`. A second section targeting the
+///   same path is rejected with [`StrictParseError::DuplicateFileSection`]
+///   rather than silently staged on top of the first.
+///
+/// # Errors
+///
+/// Returns the first [`StrictParseError`] found, with the offending 1-based line
+/// number.
+///
+/// # Examples
+///
+/// ```
+/// use mpatch::parse_patches_strict;
+///
+/// let patches = parse_patches_strict("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n").unwrap();
+/// assert_eq!(patches.len(), 1);
+///
+/// // A truncated hunk that the permissive parser accepts is rejected here:
+/// assert!(parse_patches_strict("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n").is_err());
+/// ```
+pub fn parse_patches_strict(content: &str) -> Result<Vec<StrictPatch>, StrictParseError> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return Err(StrictParseError::EmptyInput);
+    }
+    let mut patches = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with("@@") {
+            return Err(StrictParseError::MissingFileHeader { line: i + 1 });
+        }
+        let Some(old_header) = line.strip_prefix("--- ") else {
+            return Err(StrictParseError::UnexpectedLine { line: i + 1 });
+        };
+        let old_path = parse_unified_header_path(old_header)
+            .ok_or(StrictParseError::MalformedFileHeader { line: i + 1 })?;
+        i += 1;
+        let new_header = lines
+            .get(i)
+            .and_then(|l| l.strip_prefix("+++ "))
+            .ok_or(StrictParseError::MissingNewFileHeader { line: i + 1 })?;
+        let new_path = parse_unified_header_path(new_header)
+            .ok_or(StrictParseError::MalformedFileHeader { line: i + 1 })?;
+        let file_path = strict_pair_header_paths(&old_path, &new_path)
+            .ok_or(StrictParseError::MismatchedFileHeaders { line: i + 1 })?;
+        if patches
+            .iter()
+            .any(|p: &StrictPatch| p.file_path == file_path)
+        {
+            return Err(StrictParseError::DuplicateFileSection {
+                line: i,
+                path: file_path.clone(),
+            });
+        }
+        i += 1;
+
+        let mut hunks = Vec::new();
+        let mut ends_with_newline = true;
+        while i < lines.len() && lines[i].starts_with("@@") {
+            let (old_start, old_count, new_start, new_count) =
+                parse_strict_hunk_header(lines[i])
+                    .ok_or(StrictParseError::MalformedHunkHeader { line: i + 1 })?;
+            i += 1;
+            let mut hunk_lines: Vec<String> = Vec::new();
+            let mut old_rem = old_count;
+            let mut new_rem = new_count;
+            let mut prev_was_marker = false;
+            while old_rem > 0 || new_rem > 0 {
+                let Some(&body) = lines.get(i) else {
+                    return Err(StrictParseError::TruncatedHunk {
+                        line: i + 1,
+                        expected: old_rem.saturating_add(new_rem),
+                    });
+                };
+                if body == NO_NEWLINE_MARKER {
+                    let prev = match hunk_lines.last() {
+                        Some(p) if !prev_was_marker => p.as_str(),
+                        _ => return Err(StrictParseError::UnexpectedLine { line: i + 1 }),
+                    };
+                    let placement_ok = match prev.as_bytes()[0] {
+                        b'-' => old_rem == 0,
+                        b'+' => new_rem == 0,
+                        _ => old_rem == 0 && new_rem == 0,
+                    };
+                    if !placement_ok {
+                        return Err(StrictParseError::UnexpectedLine { line: i + 1 });
+                    }
+                    if prev.starts_with('+') || prev.starts_with(' ') {
+                        ends_with_newline = false;
+                    }
+                    prev_was_marker = true;
+                    i += 1;
+                    continue;
+                }
+                match body.as_bytes().first() {
+                    None | Some(b' ') => {
+                        if old_rem == 0 || new_rem == 0 {
+                            return Err(StrictParseError::UnexpectedLine { line: i + 1 });
+                        }
+                        hunk_lines.push(if body.is_empty() {
+                            " ".to_string()
+                        } else {
+                            body.to_string()
+                        });
+                        old_rem -= 1;
+                        new_rem -= 1;
+                    }
+                    Some(b'-') => {
+                        if old_rem == 0 {
+                            return Err(StrictParseError::UnexpectedLine { line: i + 1 });
+                        }
+                        hunk_lines.push(body.to_string());
+                        old_rem -= 1;
+                    }
+                    Some(b'+') => {
+                        if new_rem == 0 {
+                            return Err(StrictParseError::UnexpectedLine { line: i + 1 });
+                        }
+                        hunk_lines.push(body.to_string());
+                        new_rem -= 1;
+                    }
+                    Some(b'\\') => return Err(StrictParseError::UnexpectedLine { line: i + 1 }),
+                    _ => {
+                        return Err(StrictParseError::TruncatedHunk {
+                            line: i + 1,
+                            expected: old_rem.saturating_add(new_rem),
+                        })
+                    }
+                }
+                prev_was_marker = false;
+                i += 1;
+            }
+            if i < lines.len() && lines[i] == NO_NEWLINE_MARKER && !hunk_lines.is_empty() {
+                let prev = hunk_lines.last().unwrap();
+                if prev.starts_with('+') || prev.starts_with(' ') {
+                    ends_with_newline = false;
+                }
+                i += 1;
+            }
+            hunks.push(Hunk {
+                lines: hunk_lines,
+                old_start_line: Some(old_start),
+                new_start_line: Some(new_start),
+            });
+        }
+        if hunks.is_empty() {
+            return Err(StrictParseError::NoHunks { line: i + 1 });
+        }
+        if i < lines.len() && !lines[i].starts_with("--- ") {
+            return Err(StrictParseError::UnexpectedLine { line: i + 1 });
+        }
+        let operation = if old_path == "/dev/null" {
+            Operation::Create
+        } else if new_path == "/dev/null" {
+            Operation::Delete
+        } else {
+            Operation::Modify
+        };
+        patches.push(StrictPatch {
+            patch: Patch {
+                file_path: PathBuf::from(file_path),
+                hunks,
+                ends_with_newline,
+            },
+            operation,
+        });
+    }
+    Ok(patches)
+}
 /// Parses a string containing "Conflict Marker" style diffs (<<<<, ====, >>>>).
 ///
 /// This format is common in Git merge conflicts or AI-generated code suggestions.
@@ -7365,6 +7751,18 @@ pub fn apply_patches_to_dir_atomic(
     target_dir: &Path,
     options: ApplyOptions,
 ) -> BatchResult {
+    apply_patches_to_dir_atomic_internal(patches.iter().map(|p| (p, None)), target_dir, &options)
+}
+
+/// Shared staging/commit engine behind [`apply_patches_to_dir_atomic()`] and
+/// [`apply_patches_to_dir_atomic_strict()`].
+///
+/// Only strict patches carry an explicit file operation.
+fn apply_patches_to_dir_atomic_internal<'a>(
+    patches: impl ExactSizeIterator<Item = (&'a Patch, Option<Operation>)>,
+    target_dir: &Path,
+    options: &ApplyOptions,
+) -> BatchResult {
     debug!(
         "Applying {} patch(es) to '{}' in atomic mode (dry_run={}, fuzz={:.2}).",
         patches.len(),
@@ -7378,23 +7776,27 @@ pub fn apply_patches_to_dir_atomic(
         existed_on_disk: bool,
         original_disk_content: Option<String>,
         current_content: Option<String>,
+        delete: bool,
     }
 
     let mut staged_files: HashMap<PathBuf, StagedFile> = HashMap::new();
     let mut results: Vec<(PathBuf, Result<PatchResult, PatchError>)> =
         Vec::with_capacity(patches.len());
 
-    for (idx, patch) in patches.iter().enumerate() {
+    let count = patches.len();
+    for (idx, (patch, operation)) in patches.enumerate() {
         debug!(
             "  [Atomic Stage {}/{}] Staging '{}' ({} hunks)...",
             idx + 1,
-            patches.len(),
+            count,
             patch.file_path.display(),
             patch.hunks.len()
         );
         // A file staged by an earlier patch in this batch is not on disk yet, but it exists.
         let resolved = match ensure_path_is_safe(target_dir, &patch.file_path) {
-            Ok(path) if staged_files.contains_key(&path) => Cow::Borrowed(patch),
+            Ok(path) if operation.is_some() || staged_files.contains_key(&path) => {
+                Cow::Borrowed(patch)
+            }
             _ => resolve_patch_target(patch, target_dir),
         };
         let patch = &*resolved;
@@ -7457,11 +7859,13 @@ pub fn apply_patches_to_dir_atomic(
                     existed_on_disk: existed,
                     original_disk_content: content,
                     current_content: curr,
+                    delete: false,
                 })
             }
         };
 
-        if staged.current_content.is_none() && !patch.is_creation() {
+        let creating = operation.map_or_else(|| patch.is_creation(), |op| op == Operation::Create);
+        if staged.current_content.is_none() && !creating {
             warn!(
                 "  Atomic apply: target file '{}' not found and patch is not file creation",
                 patch.file_path.display()
@@ -7481,8 +7885,20 @@ pub fn apply_patches_to_dir_atomic(
             patch.file_path.display(),
             original_before_patch.as_deref().map_or(0, |s| s.len())
         );
-        let in_memory_res =
-            apply_patch_to_content(patch, original_before_patch.as_deref(), &options);
+        let in_memory_res = if let Some(op) = operation {
+            match strict_literal_in_memory(patch, original_before_patch.as_deref(), op) {
+                Ok(result) => result,
+                Err(error) => {
+                    results.push((
+                        patch.file_path.clone(),
+                        Err(map_io_error(safe_target_path, error)),
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            apply_patch_to_content(patch, original_before_patch.as_deref(), options)
+        };
         if in_memory_res.report.all_applied_cleanly() {
             debug!(
                 "  Atomic apply: staged changes for '{}' cleanly ({} hunks applied)",
@@ -7512,6 +7928,10 @@ pub fn apply_patches_to_dir_atomic(
             diff = Some(diff_text);
         }
 
+        staged.delete = operation.map_or_else(
+            || in_memory_res.new_content.is_empty(),
+            |op| op == Operation::Delete,
+        );
         staged.current_content = Some(in_memory_res.new_content);
 
         results.push((
@@ -7539,7 +7959,7 @@ pub fn apply_patches_to_dir_atomic(
         if options.dry_run {
             info!(
                 "  DRY RUN (atomic): Evaluated {} patch(es). No files modified on disk.",
-                patches.len()
+                count
             );
         } else if !all_applied_cleanly {
             info!("  ATOMIC APPLY ABORTED: Not all patches or hunks applied cleanly. Zero files modified on disk.");
@@ -7560,7 +7980,7 @@ pub fn apply_patches_to_dir_atomic(
 
     for staged in staged_list {
         let new_content = staged.current_content.unwrap_or_default();
-        if new_content.is_empty() {
+        if staged.delete {
             if staged.existed_on_disk && staged.safe_path.exists() {
                 debug!(
                     "  Atomic commit: removing empty file '{}'",
@@ -7671,7 +8091,60 @@ pub fn apply_patches_to_dir_atomic(
     BatchResult { results }
 }
 
-/// A strict variant of [`apply_patches_to_dir_atomic()`] that treats partial applications as an error.
+/// Applies strict patches only to their named paths. Creation requires an absent
+/// target; deletion requires a complete removal. An empty edit keeps the file.
+///
+/// Patches are expected to originate from [`parse_patches_strict()`]. Each
+/// hunk's old side must match the staged file content literally, character
+/// for character (including trailing whitespace), at exactly the coordinates
+/// declared in the hunk header. There is no relocation, no fuzz, and no
+/// whitespace-ignoring fallback; `options.fuzz_factor` is ignored.
+///
+/// The batch keeps the same all-or-nothing semantics as
+/// [`apply_patches_to_dir_atomic()`]: if any hunk of any patch fails to match
+/// literally, no file is written. The first mismatch for a file is returned
+/// as an invalid-data error with its hunk and line information.
+///
+/// # Arguments
+///
+/// * `patches` - A slice of [`Patch`] objects to apply.
+/// * `target_dir` - The base directory where patches should be applied.
+/// * `options` - Configuration for the patch operation (`dry_run` is honored;
+///   `fuzz_factor` is ignored).
+///
+/// # Returns
+///
+/// A [`BatchResult`] describing every patch's outcome. No disk writes happen
+/// unless all hunks of all patches match literally.
+///
+/// # Examples
+///
+/// ```rust
+/// # use mpatch::{parse_patches_strict, apply_patches_to_dir_atomic_strict, ApplyOptions};
+/// # use tempfile::tempdir;
+/// # use std::fs;
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = tempdir()?;
+/// fs::write(dir.path().join("a.txt"), "one\ntwo\n")?;
+/// let patches = parse_patches_strict("--- a/a.txt\n+++ b/a.txt\n@@ -2 +2 @@\n-two\n+2\n")?;
+/// let batch = apply_patches_to_dir_atomic_strict(&patches, dir.path(), ApplyOptions::exact());
+/// assert!(batch.all_applied_cleanly());
+/// assert_eq!(fs::read_to_string(dir.path().join("a.txt"))?, "one\n2\n");
+/// # Ok(())
+/// # }
+/// ```
+pub fn apply_patches_to_dir_atomic_strict(
+    patches: &[StrictPatch],
+    target_dir: &Path,
+    options: ApplyOptions,
+) -> BatchResult {
+    apply_patches_to_dir_atomic_internal(
+        patches.iter().map(|p| (&p.patch, Some(p.operation))),
+        target_dir,
+        &options,
+    )
+}
+
 ///
 /// # Arguments
 ///
@@ -9574,6 +10047,306 @@ fn restore_line_endings(original: &str, patched: String) -> String {
         }
     }
     restored
+}
+
+/// Errors produced by [`apply_patch_to_content_strict()`].
+///
+/// This enum is deliberately separate from [`PatchError`] and
+/// [`StrictApplyError`] so that strict literal application never breaks
+/// exhaustive matches written against those error types.
+#[derive(Error, Debug, PartialEq)]
+pub enum StrictLiteralApplyError {
+    /// A hunk carried no old-side start line, so its declared coordinates are
+    /// unknown and literal application is impossible.
+    #[error("Hunk {hunk} has no old-side start line in its header")]
+    MissingHunkStart {
+        /// The 1-based index of the hunk within the patch.
+        hunk: usize,
+    },
+    /// An old-side line of a hunk did not match the original content literally,
+    /// character for character (including trailing whitespace), at the declared
+    /// coordinates. No relocation or fuzz is attempted.
+    #[error("Hunk {hunk} expected {expected:?} at line {line}, but found {found:?}")]
+    LiteralMismatch {
+        /// The 1-based index of the hunk within the patch.
+        hunk: usize,
+        /// The 1-based line in the original content where the mismatch was found.
+        line: usize,
+        /// The old-side line the hunk requires at that line.
+        expected: String,
+        /// The line actually present, or `None` if the hunk ran past the end of
+        /// the content.
+        found: Option<String>,
+    },
+    /// A hunk's declared old-side start overlaps or precedes the region consumed
+    /// by the previous hunk.
+    #[error(
+        "Hunk {hunk} starts at old line {start}, which overlaps or precedes the previous hunk"
+    )]
+    OverlappingHunk {
+        /// The 1-based index of the hunk within the patch.
+        hunk: usize,
+        /// The declared 1-based old-file start line of the offending hunk.
+        start: usize,
+    },
+    /// A hunk body line did not start with one of the recognized unified diff
+    /// prefixes (` `, `-`, `+`). Strict application refuses to guess what such
+    /// a line means.
+    #[error("Hunk {hunk} contains unrecognized body line {line:?}")]
+    UnrecognizedHunkLine {
+        /// The 1-based index of the hunk within the patch.
+        hunk: usize,
+        /// The offending body line, verbatim.
+        line: String,
+    },
+    /// A pure insertion (zero-length old side) was declared at the end of
+    /// content whose final line is not newline-terminated. Appending would
+    /// silently concatenate the added line onto that unterminated line, so
+    /// the hunk is rejected; replace the final line explicitly instead.
+    #[error("Hunk {hunk} appends after line {line}, but the final line is not newline-terminated")]
+    AppendToUnterminatedLine {
+        /// The 1-based index of the hunk within the patch.
+        hunk: usize,
+        /// The 1-based line number of the unterminated final line.
+        line: usize,
+    },
+}
+
+/// Applies a patch by literal exact matching at the declared coordinates.
+///
+/// Unlike [`apply_patch_to_content()`], this function never relocates, fuzzes,
+/// or ignores whitespace: every old-side line of every hunk must match the
+/// original content character for character (including trailing whitespace) at
+/// the exact position declared by the hunk header. Hunks are interpreted in
+/// original-file coordinates and must appear in ascending, non-overlapping
+/// order. On any mismatch the whole patch is rejected and no output is
+/// produced.
+///
+/// Line endings are preserved byte for byte: untouched and context lines keep
+/// their exact original bytes (including mixed `\r\n` and `\n` endings), added
+/// lines use the file's dominant ending, and the trailing newline of the
+/// result follows the patch's `ends_with_newline` flag only when a hunk
+/// reaches the end of the file. A full deletion produces an empty string.
+///
+/// # Arguments
+///
+/// * `patch` - The [`Patch`] to apply, typically from [`parse_patches_strict()`].
+/// * `original_content` - The current file content, or `None` for creation.
+///
+/// # Returns
+///
+/// The new file content on success.
+///
+/// # Errors
+///
+/// Returns a [`StrictLiteralApplyError`] describing the first literal mismatch.
+///
+/// # Examples
+///
+/// ```
+/// # use mpatch::{parse_patches_strict, apply_patch_to_content_strict, StrictLiteralApplyError};
+/// let patch = parse_patches_strict("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n").unwrap();
+/// let out = apply_patch_to_content_strict(&patch[0], Some("old\n")).unwrap();
+/// assert_eq!(out, "new\n");
+///
+/// // A trailing space on the target line is a literal mismatch, not a fuzzy hit.
+/// let err = apply_patch_to_content_strict(&patch[0], Some("old \n")).unwrap_err();
+/// assert!(matches!(err, StrictLiteralApplyError::LiteralMismatch { line: 1, .. }));
+/// ```
+pub fn apply_patch_to_content_strict(
+    patch: &Patch,
+    original_content: Option<&str>,
+) -> Result<String, StrictLiteralApplyError> {
+    apply_patch_to_content_strict_internal(patch, original_content).map(|(content, _)| content)
+}
+
+/// Shared literal-application engine behind [`apply_patch_to_content_strict()`]
+/// and [`apply_patches_to_dir_atomic_strict()`].
+///
+/// Returns the new content plus one [`HunkApplyStatus::Applied`] entry per
+/// hunk, or the first literal mismatch. The batch caller converts an error
+/// into a failed report so that nothing is committed.
+fn apply_patch_to_content_strict_internal(
+    patch: &Patch,
+    original_content: Option<&str>,
+) -> Result<(String, Vec<HunkApplyStatus>), StrictLiteralApplyError> {
+    // Keep the original bytes intact: split inclusive so every line retains
+    // its own ending (`\n`, `\r\n`, or none at all for a final line).
+    let original_lines: Vec<&str> = original_content
+        .map(|c| c.split_inclusive('\n').collect())
+        .unwrap_or_default();
+
+    // Ending used for added lines: the file's dominant ending, else `\n`.
+    let crlf_count = original_content.map_or(0, |c| c.matches("\r\n").count());
+    let lf_only = original_content.map_or(0, |c| c.matches('\n').count()) - crlf_count;
+    let added_ending = if crlf_count > lf_only { "\r\n" } else { "\n" };
+
+    fn strip_ending(line: &str) -> &str {
+        match line.strip_suffix('\n') {
+            // A `\r` belongs to the ending only when it directly precedes
+            // the `\n`; a lone trailing `\r` on an unterminated line is
+            // ordinary content.
+            Some(body) => body.strip_suffix('\r').unwrap_or(body),
+            None => line,
+        }
+    }
+
+    // Output pieces are either borrowed original slices (ending included) or
+    // owned added lines with their ending already appended.
+    let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(original_lines.len());
+    let mut cursor = 0usize;
+    let mut last_span_end = 0usize;
+    let mut statuses = Vec::with_capacity(patch.hunks.len());
+
+    for (idx, hunk) in patch.hunks.iter().enumerate() {
+        let hunk_no = idx + 1;
+        let declared = hunk
+            .old_start_line
+            .ok_or(StrictLiteralApplyError::MissingHunkStart { hunk: hunk_no })?;
+        // A zero-length old side inserts after the declared line, so its
+        // insertion index is `declared` itself; otherwise the span starts at
+        // the declared line.
+        let old_side_len = hunk.lines.iter().filter(|l| !l.starts_with('+')).count();
+        let start = if old_side_len == 0 {
+            declared
+        } else {
+            declared.saturating_sub(1)
+        };
+        if start < cursor {
+            return Err(StrictLiteralApplyError::OverlappingHunk {
+                hunk: hunk_no,
+                start: declared,
+            });
+        }
+        if start > original_lines.len() {
+            return Err(StrictLiteralApplyError::LiteralMismatch {
+                hunk: hunk_no,
+                line: start.saturating_add(1),
+                expected: hunk
+                    .removed_lines()
+                    .first()
+                    .copied()
+                    .unwrap_or("")
+                    .to_string(),
+                found: None,
+            });
+        }
+        // A pure insertion at EOF would concatenate onto an unterminated
+        // final line; only an explicit replacement of that line is allowed.
+        if old_side_len == 0
+            && start == original_lines.len()
+            && original_lines.last().is_some_and(|l| !l.ends_with('\n'))
+        {
+            return Err(StrictLiteralApplyError::AppendToUnterminatedLine {
+                hunk: hunk_no,
+                line: original_lines.len(),
+            });
+        }
+
+        out.extend(
+            original_lines[cursor..start]
+                .iter()
+                .copied()
+                .map(Cow::Borrowed),
+        );
+
+        let mut old_pos = start;
+        for line in &hunk.lines {
+            match line.as_bytes().first() {
+                None | Some(b' ') | Some(b'-') => {
+                    let want = line.get(1..).unwrap_or("");
+                    let found = original_lines.get(old_pos).copied().map(strip_ending);
+                    if found != Some(want) {
+                        return Err(StrictLiteralApplyError::LiteralMismatch {
+                            hunk: hunk_no,
+                            line: old_pos + 1,
+                            expected: want.to_string(),
+                            found: found.map(|s| s.to_string()),
+                        });
+                    }
+                    if !line.starts_with('-') {
+                        // Context keeps its original bytes, ending included.
+                        out.push(Cow::Borrowed(original_lines[old_pos]));
+                    }
+                    old_pos += 1;
+                }
+                Some(b'+') => {
+                    let mut added = String::from(line.get(1..).unwrap_or(""));
+                    added.push_str(added_ending);
+                    out.push(Cow::Owned(added));
+                }
+                _ => {
+                    return Err(StrictLiteralApplyError::UnrecognizedHunkLine {
+                        hunk: hunk_no,
+                        line: line.clone(),
+                    });
+                }
+            }
+        }
+        cursor = old_pos;
+        last_span_end = old_pos;
+        // `replaced_lines` reports the entire matched span, context lines
+        // included, matching the lenient engine.
+        statuses.push(HunkApplyStatus::Applied {
+            location: HunkLocation {
+                start_index: start,
+                length: old_pos - start,
+            },
+            match_type: MatchType::Exact,
+            replaced_lines: original_lines[start..old_pos]
+                .iter()
+                .map(|l| strip_ending(l).to_string())
+                .collect(),
+        });
+    }
+    out.extend(original_lines[cursor..].iter().copied().map(Cow::Borrowed));
+
+    // The patch's `ends_with_newline` flag only governs the end of the file
+    // when a hunk actually reached it; an untouched tail keeps its own
+    // final-newline state.
+    let eof_touched = original_lines.is_empty() || last_span_end >= original_lines.len();
+    let mut new_content = String::new();
+    for piece in &out {
+        new_content.push_str(piece);
+    }
+    if eof_touched && !new_content.is_empty() {
+        if !patch.ends_with_newline {
+            if new_content.ends_with("\r\n") {
+                new_content.truncate(new_content.len() - 2);
+            } else if new_content.ends_with('\n') {
+                new_content.pop();
+            }
+        } else if !new_content.ends_with('\n') {
+            new_content.push_str(added_ending);
+        }
+    }
+    Ok((new_content, statuses))
+}
+
+fn strict_literal_in_memory(
+    patch: &Patch,
+    original: Option<&str>,
+    operation: Operation,
+) -> std::io::Result<InMemoryResult> {
+    use std::io::{Error, ErrorKind};
+    if operation == Operation::Create && original.is_some() {
+        return Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "creation target exists",
+        ));
+    }
+    let (new_content, hunk_results) = apply_patch_to_content_strict_internal(patch, original)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+    if operation == Operation::Delete && !new_content.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "deletion leaves content",
+        ));
+    }
+    Ok(InMemoryResult {
+        new_content,
+        report: ApplyResult { hunk_results },
+    })
 }
 
 /// A strict variant of [`apply_patch_to_content()`] that treats partial applications as an error.
