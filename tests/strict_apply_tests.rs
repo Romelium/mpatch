@@ -128,7 +128,7 @@ fn creation_from_dev_null() {
 fn deletion_removes_file_from_disk() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("gone.txt"), "x\ny\n").unwrap();
-    let diff = "--- a/gone.txt\n+++ b/gone.txt\n@@ -1,2 +0,0 @@\n-x\n-y\n";
+    let diff = "--- a/gone.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-y\n";
     let patches = parse_patches_strict(diff).unwrap();
     let batch = apply_patches_to_dir_atomic_strict(&patches, dir.path(), ApplyOptions::exact());
     assert!(batch.all_applied_cleanly());

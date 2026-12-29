@@ -6467,12 +6467,34 @@ fn strict_pair_header_paths(old: &str, new: &str) -> Option<String> {
     }
 }
 
+/// File operation declared by a unified diff's two file headers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Operation {
+    Create,
+    Modify,
+    Delete,
+}
+
+/// A parsed diff retaining file intent even for edits with empty results.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrictPatch {
+    patch: Patch,
+    operation: Operation,
+}
+
+impl std::ops::Deref for StrictPatch {
+    type Target = Patch;
+    fn deref(&self) -> &Patch {
+        &self.patch
+    }
+}
+
 /// Parses a string containing one or more raw unified diff patches, strictly.
 ///
 /// Unlike [`parse_patches()`], which tolerates and repairs many malformed or
 /// foreign inputs, this function accepts only well-formed unified diffs and
 /// reports an error instead of guessing. It is the right entry point when the
-/// input is expected to be a real `diff -u` / `git diff` style patch and silent
+/// input is expected to be a raw unified diff and silent
 /// repair (for example, treating a truncated hunk as a file deletion) would be
 /// dangerous.
 ///
@@ -6500,7 +6522,7 @@ fn strict_pair_header_paths(old: &str, new: &str) -> Option<String> {
 ///   `ends_with_newline` to `false` when attached to a `+` or ` ` line.
 /// * Nothing else may appear between or after hunks and sections: trailing junk,
 ///   orphan `+++` lines, and prose after an otherwise valid prefix are errors.
-/// * Each file section produces its own `Patch`. A second section targeting the
+/// * Each file section produces its own `StrictPatch`. A second section targeting the
 ///   same path is rejected with [`StrictParseError::DuplicateFileSection`]
 ///   rather than silently staged on top of the first.
 ///
@@ -6520,7 +6542,7 @@ fn strict_pair_header_paths(old: &str, new: &str) -> Option<String> {
 /// // A truncated hunk that the permissive parser accepts is rejected here:
 /// assert!(parse_patches_strict("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n").is_err());
 /// ```
-pub fn parse_patches_strict(content: &str) -> Result<Vec<Patch>, StrictParseError> {
+pub fn parse_patches_strict(content: &str) -> Result<Vec<StrictPatch>, StrictParseError> {
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
         return Err(StrictParseError::EmptyInput);
@@ -6546,7 +6568,10 @@ pub fn parse_patches_strict(content: &str) -> Result<Vec<Patch>, StrictParseErro
             .ok_or(StrictParseError::MalformedFileHeader { line: i + 1 })?;
         let file_path = strict_pair_header_paths(&old_path, &new_path)
             .ok_or(StrictParseError::MismatchedFileHeaders { line: i + 1 })?;
-        if patches.iter().any(|p: &Patch| p.file_path == file_path) {
+        if patches
+            .iter()
+            .any(|p: &StrictPatch| p.file_path == file_path)
+        {
             return Err(StrictParseError::DuplicateFileSection {
                 line: i,
                 path: file_path.clone(),
@@ -6649,10 +6674,20 @@ pub fn parse_patches_strict(content: &str) -> Result<Vec<Patch>, StrictParseErro
         if i < lines.len() && !lines[i].starts_with("--- ") {
             return Err(StrictParseError::UnexpectedLine { line: i + 1 });
         }
-        patches.push(Patch {
-            file_path: PathBuf::from(file_path),
-            hunks,
-            ends_with_newline,
+        let operation = if old_path == "/dev/null" {
+            Operation::Create
+        } else if new_path == "/dev/null" {
+            Operation::Delete
+        } else {
+            Operation::Modify
+        };
+        patches.push(StrictPatch {
+            patch: Patch {
+                file_path: PathBuf::from(file_path),
+                hunks,
+                ends_with_newline,
+            },
+            operation,
         });
     }
     Ok(patches)
@@ -7716,23 +7751,17 @@ pub fn apply_patches_to_dir_atomic(
     target_dir: &Path,
     options: ApplyOptions,
 ) -> BatchResult {
-    apply_patches_to_dir_atomic_internal(patches, target_dir, &options, &|patch, content| {
-        apply_patch_to_content(patch, content, &options)
-    })
+    apply_patches_to_dir_atomic_internal(patches.iter().map(|p| (p, None)), target_dir, &options)
 }
 
 /// Shared staging/commit engine behind [`apply_patches_to_dir_atomic()`] and
 /// [`apply_patches_to_dir_atomic_strict()`].
 ///
-/// `apply` computes the in-memory result (new content plus per-hunk report)
-/// for one patch given its current staged content. The batch commits to disk
-/// only when every patch reports cleanly; otherwise the filesystem is
-/// untouched.
-fn apply_patches_to_dir_atomic_internal(
-    patches: &[Patch],
+/// Only strict patches carry an explicit file operation.
+fn apply_patches_to_dir_atomic_internal<'a>(
+    patches: impl ExactSizeIterator<Item = (&'a Patch, Option<Operation>)>,
     target_dir: &Path,
     options: &ApplyOptions,
-    apply: &dyn Fn(&Patch, Option<&str>) -> InMemoryResult,
 ) -> BatchResult {
     debug!(
         "Applying {} patch(es) to '{}' in atomic mode (dry_run={}, fuzz={:.2}).",
@@ -7747,23 +7776,27 @@ fn apply_patches_to_dir_atomic_internal(
         existed_on_disk: bool,
         original_disk_content: Option<String>,
         current_content: Option<String>,
+        delete: bool,
     }
 
     let mut staged_files: HashMap<PathBuf, StagedFile> = HashMap::new();
     let mut results: Vec<(PathBuf, Result<PatchResult, PatchError>)> =
         Vec::with_capacity(patches.len());
 
-    for (idx, patch) in patches.iter().enumerate() {
+    let count = patches.len();
+    for (idx, (patch, operation)) in patches.enumerate() {
         debug!(
             "  [Atomic Stage {}/{}] Staging '{}' ({} hunks)...",
             idx + 1,
-            patches.len(),
+            count,
             patch.file_path.display(),
             patch.hunks.len()
         );
         // A file staged by an earlier patch in this batch is not on disk yet, but it exists.
         let resolved = match ensure_path_is_safe(target_dir, &patch.file_path) {
-            Ok(path) if staged_files.contains_key(&path) => Cow::Borrowed(patch),
+            Ok(path) if operation.is_some() || staged_files.contains_key(&path) => {
+                Cow::Borrowed(patch)
+            }
             _ => resolve_patch_target(patch, target_dir),
         };
         let patch = &*resolved;
@@ -7826,11 +7859,13 @@ fn apply_patches_to_dir_atomic_internal(
                     existed_on_disk: existed,
                     original_disk_content: content,
                     current_content: curr,
+                    delete: false,
                 })
             }
         };
 
-        if staged.current_content.is_none() && !patch.is_creation() {
+        let creating = operation.map_or_else(|| patch.is_creation(), |op| op == Operation::Create);
+        if staged.current_content.is_none() && !creating {
             warn!(
                 "  Atomic apply: target file '{}' not found and patch is not file creation",
                 patch.file_path.display()
@@ -7850,7 +7885,20 @@ fn apply_patches_to_dir_atomic_internal(
             patch.file_path.display(),
             original_before_patch.as_deref().map_or(0, |s| s.len())
         );
-        let in_memory_res = apply(patch, original_before_patch.as_deref());
+        let in_memory_res = if let Some(op) = operation {
+            match strict_literal_in_memory(patch, original_before_patch.as_deref(), op) {
+                Ok(result) => result,
+                Err(error) => {
+                    results.push((
+                        patch.file_path.clone(),
+                        Err(map_io_error(safe_target_path, error)),
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            apply_patch_to_content(patch, original_before_patch.as_deref(), options)
+        };
         if in_memory_res.report.all_applied_cleanly() {
             debug!(
                 "  Atomic apply: staged changes for '{}' cleanly ({} hunks applied)",
@@ -7880,6 +7928,10 @@ fn apply_patches_to_dir_atomic_internal(
             diff = Some(diff_text);
         }
 
+        staged.delete = operation.map_or_else(
+            || in_memory_res.new_content.is_empty(),
+            |op| op == Operation::Delete,
+        );
         staged.current_content = Some(in_memory_res.new_content);
 
         results.push((
@@ -7907,7 +7959,7 @@ fn apply_patches_to_dir_atomic_internal(
         if options.dry_run {
             info!(
                 "  DRY RUN (atomic): Evaluated {} patch(es). No files modified on disk.",
-                patches.len()
+                count
             );
         } else if !all_applied_cleanly {
             info!("  ATOMIC APPLY ABORTED: Not all patches or hunks applied cleanly. Zero files modified on disk.");
@@ -7928,7 +7980,7 @@ fn apply_patches_to_dir_atomic_internal(
 
     for staged in staged_list {
         let new_content = staged.current_content.unwrap_or_default();
-        if new_content.is_empty() {
+        if staged.delete {
             if staged.existed_on_disk && staged.safe_path.exists() {
                 debug!(
                     "  Atomic commit: removing empty file '{}'",
@@ -8039,8 +8091,8 @@ fn apply_patches_to_dir_atomic_internal(
     BatchResult { results }
 }
 
-/// A strict variant of [`apply_patches_to_dir_atomic()`] that treats partial applications as an error.
-/// A strict, literal variant of [`apply_patches_to_dir_atomic()`].
+/// Applies strict patches only to their named paths. Creation requires an absent
+/// target; deletion requires a complete removal. An empty edit keeps the file.
 ///
 /// Patches are expected to originate from [`parse_patches_strict()`]. Each
 /// hunk's old side must match the staged file content literally, character
@@ -8050,10 +8102,8 @@ fn apply_patches_to_dir_atomic_internal(
 ///
 /// The batch keeps the same all-or-nothing semantics as
 /// [`apply_patches_to_dir_atomic()`]: if any hunk of any patch fails to match
-/// literally, no file is written. Literal mismatches appear in the per-patch
-/// report as [`HunkApplyStatus::Failed`] entries with
-/// [`HunkApplyError::ContextNotFound`], so [`BatchResult::all_applied_cleanly`]
-/// returns `false` and the disk is untouched.
+/// literally, no file is written. The first mismatch for a file is returned
+/// as an invalid-data error with its hunk and line information.
 ///
 /// # Arguments
 ///
@@ -8084,17 +8134,15 @@ fn apply_patches_to_dir_atomic_internal(
 /// # }
 /// ```
 pub fn apply_patches_to_dir_atomic_strict(
-    patches: &[Patch],
+    patches: &[StrictPatch],
     target_dir: &Path,
     options: ApplyOptions,
 ) -> BatchResult {
-    debug!(
-        "apply_patches_to_dir_atomic_strict: applying {} patch(es) with literal matching",
-        patches.len()
-    );
-    apply_patches_to_dir_atomic_internal(patches, target_dir, &options, &|patch, content| {
-        strict_literal_in_memory(patch, content)
-    })
+    apply_patches_to_dir_atomic_internal(
+        patches.iter().map(|p| (&p.patch, Some(p.operation))),
+        target_dir,
+        &options,
+    )
 }
 
 ///
@@ -10275,27 +10323,30 @@ fn apply_patch_to_content_strict_internal(
     Ok((new_content, statuses))
 }
 
-/// Adapts [`apply_patch_to_content_strict_internal()`] to the [`InMemoryResult`]
-/// shape expected by the atomic batch engine. A literal mismatch becomes a
-/// report in which every hunk failed with [`HunkApplyError::ContextNotFound`]
-/// and the content is left unchanged, so the batch aborts without touching
-/// disk.
-fn strict_literal_in_memory(patch: &Patch, original_content: Option<&str>) -> InMemoryResult {
-    match apply_patch_to_content_strict_internal(patch, original_content) {
-        Ok((new_content, hunk_results)) => InMemoryResult {
-            new_content,
-            report: ApplyResult { hunk_results },
-        },
-        Err(_) => InMemoryResult {
-            new_content: original_content.unwrap_or_default().to_string(),
-            report: ApplyResult {
-                hunk_results: vec![
-                    HunkApplyStatus::Failed(HunkApplyError::ContextNotFound);
-                    patch.hunks.len().max(1)
-                ],
-            },
-        },
+fn strict_literal_in_memory(
+    patch: &Patch,
+    original: Option<&str>,
+    operation: Operation,
+) -> std::io::Result<InMemoryResult> {
+    use std::io::{Error, ErrorKind};
+    if operation == Operation::Create && original.is_some() {
+        return Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "creation target exists",
+        ));
     }
+    let (new_content, hunk_results) = apply_patch_to_content_strict_internal(patch, original)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+    if operation == Operation::Delete && !new_content.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "deletion leaves content",
+        ));
+    }
+    Ok(InMemoryResult {
+        new_content,
+        report: ApplyResult { hunk_results },
+    })
 }
 
 /// A strict variant of [`apply_patch_to_content()`] that treats partial applications as an error.

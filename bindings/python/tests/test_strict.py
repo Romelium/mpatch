@@ -71,6 +71,33 @@ def test_atomic_strict_rejection_writes_nothing(tmp_path):
     assert (tmp_path / "two.txt").read_text() == "never\npresent\n"
 
 
+@pytest.mark.parametrize('preview', [True, False])
+@pytest.mark.parametrize('diff', [
+    '--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+unexpected\n',
+    '--- a/missing/f\n+++ b/missing/f\n@@ -1 +1 @@\n-active\n+changed\n',
+    '--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-active\n',
+], ids=['create-existing', 'stripped-path', 'partial-delete'])
+def test_file_intent_conflict_aborts_batch(tmp_path, diff, preview):
+    target = tmp_path / 'f'
+    target.write_bytes(b'active\nretain\n')
+    first = '--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+first\n'
+    patches = mpatch.parse_patches_strict(first + diff)
+    batch = mpatch.apply_patches_to_dir_atomic_strict(patches, tmp_path, dry_run=preview)
+    assert not batch.all_applied_cleanly
+    assert list(tmp_path.iterdir()) == [target]
+    assert target.read_bytes() == b'active\nretain\n'
+
+
+def test_removing_last_line_keeps_empty_file(tmp_path):
+    target = tmp_path / 'f'
+    target.write_bytes(b'active\n')
+    diff = '--- a/f\n+++ b/f\n@@ -1 +0,0 @@\n-active\n'
+    patches = mpatch.parse_patches_strict(diff)
+    batch = mpatch.apply_patches_to_dir_atomic_strict(patches, tmp_path)
+    assert batch.all_applied_cleanly
+    assert target.read_bytes() == b''
+
+
 def test_atomic_strict_dry_run_writes_nothing(tmp_path):
     (tmp_path / "one.txt").write_text("alpha\nbeta\ngamma\n")
     patch = mpatch.parse_patches_strict(GOOD_DIFF)[0]

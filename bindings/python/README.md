@@ -148,7 +148,7 @@ app.py, hunk 1: Best fuzzy match at line 1 (score: 0.495) was below threshold (0
 
 ## Strict mode
 
-When the diff is machine-generated rather than a chat reply, opt into the opposite guarantee: apply only if every line matches exactly where the `@@` header says. Pass a raw unified diff that starts with the `---` and `+++` file headers, as `diff -u` writes it, and leave out Git metadata such as `diff --git`, `index`, and mode lines. The lenient functions above remain the default.
+Use strict mode when a mismatch must stop the edit. Pass a raw unified diff starting with `---` and `+++` headers, without Git metadata. The strict parser retains the file operation: `--- /dev/null` requires a new path, `+++ /dev/null` removes a file, and removing the last line in an ordinary edit leaves an empty file. Existing functions keep their permissive behavior.
 
 ```python
 import mpatch

@@ -509,7 +509,15 @@ def parse_patches(diff: str) -> list[Patch]:
     """
     ...
 
-def parse_patches_strict(diff: str) -> list[Patch]:
+class StrictPatch:
+    @property
+    def file_path(self) -> pathlib.Path: ...
+    @property
+    def hunks(self) -> list[Hunk]: ...
+    @property
+    def ends_with_newline(self) -> bool: ...
+
+def parse_patches_strict(diff: str) -> list[StrictPatch]:
     """
     Parses a string containing raw unified diff content using the strict parser.
 
@@ -522,7 +530,7 @@ def parse_patches_strict(diff: str) -> list[Patch]:
         diff (str): The raw unified diff content.
 
     Returns:
-        list[Patch]: A list of parsed patches.
+        list[StrictPatch]: A list of parsed patches.
 
     Raises:
         ParseError: If the content is not a well-formed strict unified diff.
@@ -729,7 +737,7 @@ def apply_patch_to_content(
     ...
 
 def apply_patch_to_content_strict(
-    patch: Patch,
+    patch: StrictPatch,
     original: str | None = None,
 ) -> str:
     """
@@ -740,7 +748,7 @@ def apply_patch_to_content_strict(
     Untouched bytes, including line endings, are preserved verbatim.
 
     Args:
-        patch (Patch): The patch to apply.
+        patch (StrictPatch): The patch to apply.
         original (str | None, optional): The original content. None for file creation. Defaults to None.
 
     Returns:
@@ -847,7 +855,7 @@ def apply_patches_to_dir_atomic(
     ...
 
 def apply_patches_to_dir_atomic_strict(
-    patches: list[Patch],
+    patches: list[StrictPatch],
     target_dir: str | os.PathLike[Any],
     *,
     dry_run: bool = False,
@@ -860,7 +868,7 @@ def apply_patches_to_dir_atomic_strict(
     unless all patches apply cleanly.
 
     Args:
-        patches (list[Patch]): The patches to apply.
+        patches (list[StrictPatch]): The patches to apply.
         target_dir (str | os.PathLike): The base directory to apply the patches.
         dry_run (bool, optional): If True, previews changes without writing to disk. Default is False.
 

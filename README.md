@@ -168,7 +168,7 @@ Executable-bit changes are applied only on Unix. On Windows, `mpatch` applies th
 
 ## Strict mode
 
-When the diff is machine-generated rather than an AI reply, the strict library functions (Rust and Python) give the opposite guarantee: apply only if every line matches exactly where the `@@` header says. Pass a raw unified diff that starts with the `---` and `+++` file headers, as `diff -u` writes it, and leave out Git metadata such as `diff --git`, `index`, and mode lines. The lenient behavior above remains the default.
+Use strict mode when a mismatch must stop the edit. Pass a raw unified diff starting with `---` and `+++` headers, without Git metadata. The strict parser retains the file operation: `--- /dev/null` requires a new path, `+++ /dev/null` removes a file, and removing the last line in an ordinary edit leaves an empty file. Existing functions keep their permissive behavior.
 
 ```rust,no_run
 use mpatch::{apply_patches_to_dir_atomic_strict, parse_patches_strict, ApplyOptions};

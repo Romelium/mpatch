@@ -1102,6 +1102,36 @@ fn parse_patches(py: Python<'_>, diff: &str) -> PyResult<Vec<PyPatch>> {
     })
 }
 
+/// A raw unified diff that retains its create, edit or delete operation.
+#[pyclass(module = "mpatch", name = "StrictPatch", from_py_object)]
+#[derive(Clone)]
+struct PyStrictPatch {
+    inner: ::mpatch::StrictPatch,
+}
+
+#[pymethods]
+impl PyStrictPatch {
+    #[getter]
+    fn file_path(&self) -> PathBuf {
+        self.inner.file_path.clone()
+    }
+
+    #[getter]
+    fn hunks(&self) -> Vec<PyHunk> {
+        self.inner
+            .hunks
+            .iter()
+            .cloned()
+            .map(|inner| PyHunk { inner })
+            .collect()
+    }
+
+    #[getter]
+    fn ends_with_newline(&self) -> bool {
+        self.inner.ends_with_newline
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (diff))]
 /// Parses a string containing raw unified diff content using the strict parser.
@@ -1115,16 +1145,21 @@ fn parse_patches(py: Python<'_>, diff: &str) -> PyResult<Vec<PyPatch>> {
 ///     diff (str): The raw unified diff content.
 ///
 /// Returns:
-///     list[Patch]: A list of parsed patches.
+///     list[StrictPatch]: A list of parsed patches.
 ///
 /// Raises:
 ///     ParseError: If the content is not a well-formed strict unified diff.
-fn parse_patches_strict(py: Python<'_>, diff: &str) -> PyResult<Vec<PyPatch>> {
+fn parse_patches_strict(py: Python<'_>, diff: &str) -> PyResult<Vec<PyStrictPatch>> {
     let diff_str = diff.to_string();
     py.detach(move || {
         ::mpatch::parse_patches_strict(&diff_str)
             .map_err(map_strict_parse_err)
-            .map(|patches| patches.into_iter().map(|p| PyPatch { inner: p }).collect())
+            .map(|patches| {
+                patches
+                    .into_iter()
+                    .map(|p| PyStrictPatch { inner: p })
+                    .collect()
+            })
     })
 }
 
@@ -1362,7 +1397,7 @@ fn apply_patch_to_content(
 /// Untouched bytes, including line endings, are preserved verbatim.
 ///
 /// Args:
-///     patch (Patch): The patch to apply.
+///     patch (StrictPatch): The patch to apply.
 ///     original (str | None, optional): The original content. None for file creation. Defaults to None.
 ///
 /// Returns:
@@ -1372,7 +1407,7 @@ fn apply_patch_to_content(
 ///     ApplyError: If any hunk fails to match the original content literally.
 fn apply_patch_to_content_strict(
     py: Python<'_>,
-    patch: &PyPatch,
+    patch: &PyStrictPatch,
     original: Option<&str>,
 ) -> PyResult<String> {
     let patch_inner = patch.inner.clone();
@@ -1526,7 +1561,7 @@ fn apply_patches_to_dir_atomic(
 /// unless all patches apply cleanly.
 ///
 /// Args:
-///     patches (list[Patch]): The patches to apply.
+///     patches (list[StrictPatch]): The patches to apply.
 ///     target_dir (str | os.PathLike): The base directory to apply the patches.
 ///     dry_run (bool, optional): If True, previews changes without writing to disk. Default is False.
 ///
@@ -1534,13 +1569,13 @@ fn apply_patches_to_dir_atomic(
 ///     BatchResult: The aggregated results of the applications.
 fn apply_patches_to_dir_atomic_strict(
     py: Python<'_>,
-    patches: Vec<PyPatch>,
+    patches: Vec<PyStrictPatch>,
     target_dir: PathBuf,
     dry_run: bool,
 ) -> PyBatchResult {
     let options = build_apply_options(0.0, dry_run);
 
-    let patches_inner: Vec<::mpatch::Patch> = patches.into_iter().map(|p| p.inner).collect();
+    let patches_inner: Vec<::mpatch::StrictPatch> = patches.into_iter().map(|p| p.inner).collect();
 
     let result = py.detach(move || {
         ::mpatch::apply_patches_to_dir_atomic_strict(&patches_inner, &target_dir, options)
@@ -1711,6 +1746,7 @@ fn mpatch(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<PyHunk>()?;
     m.add_class::<PyPatch>()?;
+    m.add_class::<PyStrictPatch>()?;
     m.add_class::<PyApplyResult>()?;
     m.add_class::<PyHunkFailure>()?;
     m.add_class::<PyHunkApplyStatus>()?;
